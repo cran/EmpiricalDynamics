@@ -1,10 +1,10 @@
-efe2fb2a27b981af10361a300a0ad26b *DESCRIPTION
+ab5bfa8e8d20e29c6b4b9e01f245ef7b *DESCRIPTION
 d6dfab5033af9f26ffe5e74e684821b1 *LICENSE
-07c4a9ca9108f52b437d3e070dbf8430 *NAMESPACE
+d6a53f6b562046e7bd0fad74615e6fe0 *NAMESPACE
 63c8f753195da2e22e649dafd548c678 *R/exploration.R
 7100b3de464d10cfe4d62b6954988fb2 *R/output.R
-5c07b6d70d710037ad224998e66441e1 *R/preprocessing.R
-d5aaec7a8ce4a21000b5aeff3c716c84 *R/residual_analysis.R
+becc21627bb70bdc7551a7756b4410d0 *R/preprocessing.R
+536a46e7bd96049d68ce5a84d224c306 *R/residual_analysis.R
 252bd6e266ecdae93bdb5439133dbe04 *R/symbolic_search.R
 cee1a6715ee1e971c1553146b80fa4e0 *R/utils.R
 085f2f360907fec16d148c207aec4dd9 *R/validation.R
@@ -12,7 +12,7 @@ cee1a6715ee1e971c1553146b80fa4e0 *R/utils.R
 e9e175dc5f0be85e79fa4d6023e1b62d *build/vignette.rds
 3941937d9902ea54348d8d2b201bcb28 *inst/doc/getting-started.R
 4f5890cfd7b92104381397d33b9ce306 *inst/doc/getting-started.Rmd
-8a17b9cd323d2d6d84280366c63d992c *inst/doc/getting-started.html
+6b85fc99c74ec6c46f599f3740e8e3a4 *inst/doc/getting-started.html
 08cc3d10ed09e277b47022c385f26410 *inst/extdata/business_cycle.csv
 9e56e7cd0b167fa44739d2d5ca1dbf3c *inst/extdata/epidemic_data.csv
 a0a482df6e098e54993cf414eaf27bc6 *inst/extdata/interest_rate.csv
@@ -39,7 +39,7 @@ b4758facb1bbbfe28bdd838f720c04a9 *man/compute_derivative_fd.Rd
 7f7740252e04a876fa62ae3f7cbd3d11 *man/compute_derivative_savgol.Rd
 ebe9c97ef45b3b570522510816f414bc *man/compute_derivative_spectral.Rd
 ea418b81a99b175ecef97bde6d66c266 *man/compute_derivative_spline.Rd
-dfee5cae2dfc582c5b633d5331628848 *man/compute_derivative_tvr.Rd
+3846d6ff70c4e136773da24f6007df33 *man/compute_derivative_tvr.Rd
 3832b393b23262734eed9e7fbb322086 *man/compute_derivatives.Rd
 f151be0112699d9710532c5e32495b95 *man/compute_kurtosis.Rd
 a8f6aeac301c4d9209571a70814ec7fc *man/compute_residuals.Rd
@@ -56,8 +56,9 @@ de247975606985880d1df0e31146124b *man/df_to_latex.Rd
 f0052624bec7ed1511e3784f813aad37 *man/df_to_markdown.Rd
 74850f44fc0ac5dd47548d5e4b6b8c27 *man/diagnose_sampling_frequency.Rd
 57fe47d26fcdaea521c35a6d7c4b56f4 *man/ed_theme.Rd
+9676a29f6954435d314884e47af97dc1 *man/estimate_diffusion_qv.Rd
 f5cc2ea5eb8494c73e8abddf9f023ee3 *man/estimate_initial_values.Rd
-acb7fdf71e642b5e15de5a0ad0a40cb2 *man/estimate_sde_iterative.Rd
+b344f32f6abb11397e1a32ed74e64b6e *man/estimate_sde_iterative.Rd
 afd1431d572eca6d45dc6ffda4dee3b9 *man/eval_with_coefs.Rd
 33f39a6cab9318bff7ddb914c2a3cca4 *man/exploration.Rd
 a16a7066f9541c1d39fd7e54b4955ba9 *man/explore_dynamics.Rd
@@ -106,7 +107,7 @@ f3e2f142c841a9e0fe951b4faa357585 *man/read_empirical_data.Rd
 6175bdb1d8a67c4423025eb2c6d4439f *man/save_plots.Rd
 cc80d280f5089fa4d1abe72320263a11 *man/section_header.Rd
 0445ee8d2b441125ee5a25a88105f09d *man/select_equation.Rd
-8d44770231276071f8b5ec82321b7af1 *man/select_lambda_cv_tvr.Rd
+8ff4cd7ec69a47d72b31643b58fa8c36 *man/select_lambda_cv_tvr.Rd
 30750c8f42136188d63d7a0682fdf233 *man/sensitivity_analysis.Rd
 55ea29860fe84e593e5393f74c61aea0 *man/setup_julia_backend.Rd
 698b63e4b78d99127f0066e357cb4c03 *man/simulate_trajectory.Rd
