@@ -29,7 +29,28 @@ NULL
 #' @param horizon For rolling CV, forecast horizon.
 #' @param refit_derivative Logical; whether to recompute derivatives for each fold (currently unused).
 #' @param diff_method Differentiation method if refitting (currently unused).
+#' @param weights Optional vector of observation weights, one per row of
+#'   \code{data}. Each fold is refitted with the weights of its own training
+#'   rows, so that a search run under weights is validated under them too.
+#' @param refit_engine Which engine re-estimates the constants on each training
+#'   fold: \code{"r"} (the default) uses this package's nonlinear least squares;
+#'   \code{"julia"} hands the equation to SymbolicRegression.jl's own constant
+#'   optimisation, which is the optimiser and the loss the search itself used,
+#'   and requires Julia and the \code{JuliaCall} package. The default is
+#'   \code{"r"} so that the figure a given equation gets does not depend on
+#'   what happens to be installed on the machine.
 #' @param verbose Print progress.
+#'
+#' @details A discovered equation arrives with its constants already fitted, as
+#'   numeric literals, and there is nothing in it left to estimate. Before the
+#'   folds begin, such an equation is passed through
+#'   \code{\link{parameterize_equation}}: its literals become free parameters
+#'   starting at the values the search found, and each fold re-estimates them on
+#'   its own training rows. An equation specified by the user, which already has
+#'   named free parameters, keeps taking its starting values from its own
+#'   coefficients. An equation with no constants at all is not refitted -- there
+#'   is nothing to refit -- and is scored by evaluating it on the held-out rows;
+#'   the returned object says so in \code{refitted}.
 #'
 #' @return Object of class "cv_result" containing:
 #'   \item{rmse}{Root mean squared error per fold}
@@ -39,6 +60,13 @@ NULL
 #'   \item{sd_rmse}{Standard deviation of RMSE}
 #'   \item{predictions}{List of predicted vs actual per fold}
 #'   \item{fold_indices}{Indices used for each fold}
+#'   \item{refitted}{Whether the equation was re-estimated on each fold}
+#'   \item{parameterization}{The parameterised expression that was refitted, when
+#'     the equation was a discovered one, and \code{NULL} otherwise}
+#'   \item{refit_engine}{The engine that did the refitting}
+#'   \item{stalled_folds}{Folds in which the Julia optimiser did not move off
+#'     its starting constants, so the error reported for them is that of the
+#'     equation as the search left it. Empty for the R engine.}
 #'
 #' @examples
 #' \donttest{
@@ -69,8 +97,10 @@ cross_validate <- function(equation, data, response = NULL,
                            horizon = 1,
                            refit_derivative = FALSE,
                            diff_method = "tvr",
+                           weights = NULL,
+                           refit_engine = c("r", "julia"),
                            verbose = TRUE) {
-  
+
   # Compatibility: derivative_col is alias for response
   if (is.null(response) && !is.null(derivative_col)) {
     response <- derivative_col
@@ -78,9 +108,21 @@ cross_validate <- function(equation, data, response = NULL,
   if (is.null(response)) {
     stop("Must specify 'response' or 'derivative_col'", call. = FALSE)
   }
-  
+
   method <- match.arg(method)
+  refit_engine <- match.arg(refit_engine)
+  equation <- as_symbolic_equation(equation)
   n <- nrow(data)
+
+  if (!is.null(weights)) {
+    if (!is.numeric(weights) || length(weights) != n) {
+      stop("'weights' must be a numeric vector with one value per row of 'data'.",
+           call. = FALSE)
+    }
+    if (any(!is.finite(weights)) || any(weights < 0)) {
+      stop("'weights' must be finite and non-negative.", call. = FALSE)
+    }
+  }
   
   # Generate fold indices
   fold_indices <- switch(method,
@@ -91,7 +133,14 @@ cross_validate <- function(equation, data, response = NULL,
   
   # Extract formula from equation
   if (inherits(equation, "symbolic_equation")) {
-    eq_expr <- equation$expression
+    eq_expr <- if (!is.null(equation$expression)) {
+      equation$expression
+    } else {
+      equation$string
+    }
+    if (is.null(eq_expr)) {
+      stop("The equation carries neither an expression nor a string.", call. = FALSE)
+    }
     eq_type <- "symbolic"
   } else if (inherits(equation, "nls")) {
     form <- stats::formula(equation)
@@ -103,6 +152,19 @@ cross_validate <- function(equation, data, response = NULL,
     stop("Unknown equation type. Expected symbolic_equation, nls, or lm object.")
   }
   
+  # How the equation will be re-estimated, decided once rather than per fold.
+  plan <- if (eq_type == "symbolic") {
+    cv_refit_plan(eq_expr, equation, data)
+  } else {
+    list(kind = eq_type, expression = NULL, start = NULL,
+         n_parameters = NA_integer_)
+  }
+
+  if (identical(refit_engine, "julia") && eq_type != "symbolic") {
+    stop("'refit_engine = \"julia\"' applies to symbolic equations only.",
+         call. = FALSE)
+  }
+
   # Storage for results
   results <- list(
     rmse = numeric(k),
@@ -111,53 +173,78 @@ cross_validate <- function(equation, data, response = NULL,
     predictions = vector("list", k),
     fold_indices = fold_indices
   )
-  
+
+  # Folds where the Julia optimiser did not move off its starting point.
+  stalled <- integer(0)
+
   for (i in seq_len(k)) {
     if (verbose) message("Fold ", i, "/", k)
-    
+
     test_idx <- fold_indices[[i]]
     train_idx <- setdiff(seq_len(n), test_idx)
-    
+
     train_data <- data[train_idx, , drop = FALSE]
     test_data <- data[test_idx, , drop = FALSE]
-    
-    # Refit on training data
-    fitted_model <- tryCatch({
+    train_weights <- if (is.null(weights)) NULL else weights[train_idx]
+
+    # Refit on training data and predict on the held-out rows
+    pred <- tryCatch({
       if (eq_type == "lm") {
-        stats::lm(form, data = train_data)
+        stats::predict(stats::lm(form, data = train_data), newdata = test_data)
+
       } else if (eq_type == "nls") {
         if (!requireNamespace("minpack.lm", quietly = TRUE)) {
           stop("Package 'minpack.lm' is required for NLS fitting.")
         }
         # For NLS, need starting values
         start_vals <- as.list(stats::coef(equation))
-        minpack.lm::nlsLM(form, data = train_data, start = start_vals,
-                          control = minpack.lm::nls.lm.control(maxiter = 200))
+        args <- list(formula = form, data = train_data, start = start_vals,
+                     control = minpack.lm::nls.lm.control(maxiter = 200))
+        if (!is.null(train_weights)) args$weights <- train_weights
+        stats::predict(do.call(minpack.lm::nlsLM, args), newdata = test_data)
+
+      } else if (identical(refit_engine, "julia")) {
+        got <- ed_julia_refit(eq_expr, train_data = train_data,
+                              test_data = test_data, response = response,
+                              weights = train_weights)
+        if (!isTRUE(got$ok)) stop(got$message, call. = FALSE)
+        if (identical(plan$kind, "discovered") && !isTRUE(got$moved)) {
+          stalled <- c(stalled, i)
+        }
+        got$predictions
+
+      } else if (identical(plan$kind, "fixed")) {
+        # Nothing to estimate: the equation is scored as it stands.
+        rep_len(as.numeric(eval(parse(text = plan$expression),
+                                envir = create_eval_env(test_data))),
+                nrow(test_data))
+
       } else {
-        # Symbolic equation - use fit_specified_equation
-        fit_specified_equation(
-          eq_expr,
+        fitted_model <- fit_specified_equation(
+          plan$expression,
           data = train_data,
           response = response,
-          start = as.list(stats::coef(equation))
+          start = plan$start,
+          method = cv_fit_method(plan$expression, train_data),
+          weights = train_weights
         )
+        stats::predict(fitted_model, newdata = test_data)
       }
     }, error = function(e) {
-      warning("Fold ", i, " fitting failed: ", e$message)
+      warning("Fold ", i, " fitting failed: ", conditionMessage(e))
       NULL
     })
-    
-    if (is.null(fitted_model)) {
+
+    if (is.null(pred)) {
       results$rmse[i] <- NA
       results$mae[i] <- NA
       results$r_squared[i] <- NA
       next
     }
-    
-    # Predict on test data
-    pred <- stats::predict(fitted_model, newdata = test_data)
+
+    pred <- as.numeric(pred)
     actual <- test_data[[response]]
-    
+
     # Calculate metrics
     residuals <- actual - pred
     results$rmse[i] <- sqrt(mean(residuals^2, na.rm = TRUE))
@@ -182,9 +269,105 @@ cross_validate <- function(equation, data, response = NULL,
   results$mean_r_squared <- mean(results$r_squared, na.rm = TRUE)
   results$method <- method
   results$k <- k
-  
+  results$refitted <- !identical(plan$kind, "fixed")
+  results$parameterization <- if (identical(plan$kind, "discovered")) {
+    plan$expression
+  } else {
+    NULL
+  }
+  results$refit_engine <- if (eq_type == "symbolic") refit_engine else "r"
+
+  # Reported rather than hidden: the search's constant optimisation perturbs
+  # its restarts multiplicatively, so a constant the search left at zero cannot
+  # move, and the error below is the error of the equation as it stands, not of
+  # the equation refitted.
+  results$stalled_folds <- stalled
+  if (length(stalled) > 0L) {
+    warning("The Julia optimiser did not move off its starting constants in ",
+            length(stalled), " of ", k, " folds; the error reported for those ",
+            "folds is that of the equation as the search left it")
+  }
+
   class(results) <- "cv_result"
   return(results)
+}
+
+
+#' Accept an equation in any of the shapes this package hands out
+#'
+#' \code{symbolic_search()} returns its candidates in \code{all_equations} as
+#' plain lists -- a string, a complexity, an error -- while
+#' \code{get_pareto_set()} and \code{select_equation()} wrap the same content in
+#' a \code{symbolic_equation}. Validation used to insist on the second and
+#' refuse the first with "Unknown equation type", so the records the search
+#' itself produces could not be handed to the package's own cross-validation.
+#' Anything carrying an expression is now accepted and classed here.
+#'
+#' @keywords internal
+#' @noRd
+as_symbolic_equation <- function(equation) {
+  if (inherits(equation, "symbolic_equation")) return(equation)
+  if (!is.list(equation) || is.data.frame(equation)) return(equation)
+
+  expression <- equation$expression
+  if (is.null(expression)) expression <- equation$string
+  if (is.null(expression) || !is.character(expression) ||
+      length(expression) != 1L || !nzchar(expression)) {
+    return(equation)
+  }
+
+  equation$expression <- expression
+  if (is.null(equation$string)) equation$string <- expression
+  class(equation) <- c("symbolic_equation", class(equation))
+  equation
+}
+
+
+#' Decide how an equation is to be re-estimated on each fold
+#'
+#' Three cases. An equation whose expression mentions names the data does not
+#' carry has free parameters already and is refitted as it stands. A discovered
+#' equation mentions only data columns, because its constants are literals: it
+#' is parameterised, and the literals become the starting values. An equation
+#' that mentions only data columns and carries no literal has nothing to
+#' estimate.
+#'
+#' @keywords internal
+#' @noRd
+cv_refit_plan <- function(eq_expr, equation, data) {
+  free <- setdiff(all.vars(parse(text = eq_expr)), names(data))
+
+  if (length(free) > 0L) {
+    coefs <- stats::coef(equation)
+    start <- if (!is.null(coefs) && length(coefs) > 0L) as.list(coefs) else NULL
+    return(list(kind = "specified", expression = eq_expr, start = start,
+                n_parameters = length(free)))
+  }
+
+  parameterised <- parameterize_equation(eq_expr, data = data)
+  if (parameterised$n_parameters == 0L) {
+    return(list(kind = "fixed", expression = eq_expr, start = list(),
+                n_parameters = 0L))
+  }
+
+  list(kind = "discovered", expression = parameterised$expression,
+       start = parameterised$start, n_parameters = parameterised$n_parameters)
+}
+
+
+#' Which optimiser to refit an expression with
+#'
+#' An equation that mentions no variable at all -- a bare constant, which the
+#' search does propose at complexity one -- has a one-by-one gradient, and the
+#' nonlinear least squares routines recycle it against the full weight vector.
+#' Such an equation is fitted by general optimisation instead, where a scalar
+#' prediction is expected.
+#'
+#' @keywords internal
+#' @noRd
+cv_fit_method <- function(expression, data) {
+  mentioned <- intersect(all.vars(parse(text = expression)), names(data))
+  if (length(mentioned) == 0L) "optim" else "LM"
 }
 
 #' Create Random Folds
@@ -236,7 +419,19 @@ create_rolling_folds <- function(n, k, horizon = 1) {
 print.cv_result <- function(x, ...) {
   cat("Cross-Validation Results\n")
   cat("========================\n")
-  cat("Method:", x$method, "with", x$k, "folds\n\n")
+  cat("Method:", x$method, "with", x$k, "folds\n")
+  if (!is.null(x$refitted)) {
+    if (isTRUE(x$refitted)) {
+      cat("Refitted per fold with the", x$refit_engine, "engine")
+      if (!is.null(x$parameterization)) {
+        cat(" as:", x$parameterization)
+      }
+      cat("\n")
+    } else {
+      cat("Not refitted: the equation carries no constant to estimate\n")
+    }
+  }
+  cat("\n")
   cat("RMSE:     ", sprintf("%.4f (SD: %.4f)", x$mean_rmse, x$sd_rmse), "\n")
   cat("MAE:      ", sprintf("%.4f", x$mean_mae), "\n")
   cat("R-squared:", sprintf("%.4f", x$mean_r_squared), "\n\n")
@@ -670,71 +865,230 @@ compare_trajectories <- function(simulation, observed_data,
 # QUALITATIVE VALIDATION
 # =============================================================================
 
-#' Analyze Fixed Points
-#'
-#' Finds and characterizes fixed points of the discovered equation.
-#'
-#' @param equation Fitted equation object.
-#' @param variable Name of the main variable.
-#' @param range Numeric vector of length 2 specifying search range.
-#' @param n_grid Number of grid points for initial search.
-#' @param exogenous_values Named list of fixed values for exogenous variables.
-#'
-#' @return Data frame of fixed points with stability classification.
-#' @examples
-#' \donttest{
-#' # Toy example: dZ = 2*Z - Z^2 (Logistic growth)
-#' data <- data.frame(Z = seq(0.1, 3, length.out=50))
-#' data$dZ <- 2*data$Z - data$Z^2
-#' model <- stats::lm(dZ ~ I(Z) + I(Z^2) + 0, data = data)
-#'
-#' # Analyze (note: linear models on dZ aren't direct ODEs, but this demonstrates structure)
-#' # For correct usage, 'equation' should be from fit_specified_equation
-#' fp <- analyze_fixed_points(model, variable = "Z", range = c(0, 3))
-#' }
-#' @export
-analyze_fixed_points <- function(equation, variable, 
-                                 range = c(-10, 10),
-                                 n_grid = 100,
-                                 exogenous_values = list()) {
-  
-  # Extract expression
+# Extract the pieces every qualitative routine needs from a fitted equation:
+# how it must be evaluated, which symbols it consults, and which coefficients
+# it carries. "expression" equations (symbolic_equation, nls) evaluate their
+# formula text in an environment; "model" equations (lm, and glm through
+# inheritance) must be evaluated by their own predict() machinery, because
+# their coefficient names -- "I(Z)", "(Intercept)", factor contrasts -- are
+# term labels, not symbols of the formula text, and injecting them into an
+# evaluation environment binds nothing the expression ever consults.
+ed_equation_pieces <- function(equation) {
   if (inherits(equation, "symbolic_equation")) {
     expr_str <- if (!is.null(equation$expression)) {
       equation$expression
     } else {
       equation$string
     }
-    coefs <- stats::coef(equation)
-  } else if (inherits(equation, "nls") || inherits(equation, "lm")) {
-    expr_str <- deparse(stats::formula(equation)[[3]])
-    coefs <- stats::coef(equation)
+    list(kind = "expression", expr_str = expr_str,
+         symbols = all.vars(str2lang(expr_str)),
+         coefs = stats::coef(equation))
+  } else if (inherits(equation, "nls")) {
+    # nls parameter names are genuine symbols of its formula, so the
+    # expression path is exact for it.
+    expr_str <- paste(deparse(stats::formula(equation)[[3]]), collapse = " ")
+    list(kind = "expression", expr_str = expr_str,
+         symbols = all.vars(str2lang(expr_str)),
+         coefs = stats::coef(equation))
+  } else if (inherits(equation, "lm")) {
+    trm <- stats::delete.response(stats::terms(equation))
+    list(kind = "model", expr_str = NULL,
+         symbols = all.vars(trm),
+         coefs = stats::coef(equation))
   } else {
-    stop("Unknown equation type")
+    stop("Unknown equation type: expected a 'symbolic_equation', 'nls', ",
+         "'lm' or 'glm' object, got ",
+         paste(class(equation), collapse = "/"), call. = FALSE)
   }
-  
-  # Create evaluation function
-  eval_env <- new.env()
-  if (!is.null(coefs)) {
-    for (nm in names(coefs)) {
-      eval_env[[nm]] <- coefs[nm]
+}
+
+# A declared value that carries no name binds nothing: names(x) is NULL and
+# the injection loop runs zero times, silently. Refuse that up front.
+ed_check_named_list <- function(x, what) {
+  if (length(x) == 0L) return(invisible(NULL))
+  nms <- names(x)
+  if (is.null(nms) || any(!nzchar(nms))) {
+    stop("every element of '", what, "' must be named: an unnamed value ",
+         "cannot bind to any symbol of the equation and would be ignored ",
+         "silently", call. = FALSE)
+  }
+  if (anyDuplicated(nms)) {
+    stop("'", what, "' declares the name '",
+         nms[anyDuplicated(nms)], "' more than once", call. = FALSE)
+  }
+  invisible(NULL)
+}
+
+#' Analyze Fixed Points
+#'
+#' Finds and characterizes fixed points of the discovered equation.
+#'
+#' For \code{lm} and \code{glm} equations the right-hand side is evaluated
+#' through the model's own \code{predict()} machinery (on the response scale
+#' for \code{glm}), so the fitted coefficients enter exactly as fitted --
+#' \code{I()} terms, factors and link functions included. For
+#' \code{symbolic_equation} and \code{nls} equations the expression is
+#' evaluated with the fitted coefficients bound by name.
+#'
+#' Every name consulted by the equation must be accounted for: the search
+#' \code{variable}, a fitted coefficient, or a value declared in
+#' \code{exogenous_values}. A free symbol without a value, an unnamed
+#' declaration, a declaration that collides with the search variable or with
+#' a fitted coefficient -- each of these is reported instead of being
+#' silently ignored or silently overwriting the fit. To vary a fitted
+#' coefficient deliberately, use \code{coefficient_values}.
+#'
+#' @param equation Fitted equation object (\code{symbolic_equation},
+#'   \code{nls}, \code{lm} or \code{glm}).
+#' @param variable Name of the main variable.
+#' @param range Numeric vector of length 2 specifying search range.
+#' @param n_grid Number of grid points for initial search.
+#' @param exogenous_values Named list of fixed values for exogenous variables.
+#' @param coefficient_values Named list of deliberate overrides for fitted
+#'   coefficients; every name must match a fitted coefficient.
+#'
+#' @return Data frame of fixed points with stability classification. The
+#'   values any exogenous variables were held at travel with the result as
+#'   its \code{"exogenous_values"} attribute, because a fixed point found
+#'   under fixed exogenous values is conditional on that fixing.
+#' @examples
+#' # dZ = 2*Z - Z^2: fixed points at 0 (unstable, f' = +2)
+#' #                            and at 2 (stable,   f' = -2)
+#' data <- data.frame(Z = seq(0.1, 3, length.out = 50))
+#' data$dZ <- 2 * data$Z - data$Z^2
+#' model <- stats::lm(dZ ~ I(Z) + I(Z^2) + 0, data = data)
+#' analyze_fixed_points(model, variable = "Z", range = c(-1, 3))
+#' @export
+analyze_fixed_points <- function(equation, variable,
+                                 range = c(-10, 10),
+                                 n_grid = 100,
+                                 exogenous_values = list(),
+                                 coefficient_values = list()) {
+
+  if (!is.character(variable) || length(variable) != 1L || !nzchar(variable)) {
+    stop("'variable' must be a single variable name", call. = FALSE)
+  }
+  if (!is.numeric(range) || length(range) != 2L || !all(is.finite(range)) ||
+      range[1] >= range[2]) {
+    stop("'range' must be two finite numbers in increasing order",
+         call. = FALSE)
+  }
+  ed_check_named_list(exogenous_values, "exogenous_values")
+  ed_check_named_list(coefficient_values, "coefficient_values")
+
+  pieces <- ed_equation_pieces(equation)
+  coefs <- pieces$coefs
+
+  if (variable %in% names(exogenous_values)) {
+    stop("'exogenous_values' declares the search variable '", variable,
+         "': the declared value would be overwritten at every grid point ",
+         "and bind nothing", call. = FALSE)
+  }
+  if (!(variable %in% pieces$symbols)) {
+    stop("variable '", variable, "' does not appear in the equation ",
+         "(its variables are: ", paste(pieces$symbols, collapse = ", "),
+         "); the equation would be constant in it", call. = FALSE)
+  }
+  if (length(coefficient_values)) {
+    unknown <- setdiff(names(coefficient_values), names(coefs))
+    if (length(unknown)) {
+      stop("'coefficient_values' names ",
+           paste0("'", unknown, "'", collapse = ", "),
+           " which are not fitted coefficients of this equation ",
+           "(fitted: ", paste(names(coefs), collapse = ", "), ")",
+           call. = FALSE)
     }
   }
-  for (nm in names(exogenous_values)) {
-    eval_env[[nm]] <- exogenous_values[[nm]]
+  unused <- setdiff(names(exogenous_values), pieces$symbols)
+  if (length(unused)) {
+    warning("'exogenous_values' declares ",
+            paste0("'", unused, "'", collapse = ", "),
+            ", which the equation never consults: the declaration has ",
+            "no effect", call. = FALSE)
   }
-  
-  f <- function(z) {
-    eval_env[[variable]] <- z
-    tryCatch(
-      eval(parse(text = expr_str), envir = eval_env),
-      error = function(e) NA
-    )
+
+  if (pieces$kind == "model") {
+    # lm / glm: evaluate through the model's own prediction machinery.
+    needed <- setdiff(pieces$symbols, c(variable, names(exogenous_values)))
+    if (length(needed)) {
+      stop("the model consults ",
+           paste0("'", needed, "'", collapse = ", "),
+           " but no value was declared for ",
+           if (length(needed) == 1L) "it" else "them",
+           ": pass fixed values through 'exogenous_values'", call. = FALSE)
+    }
+    if (length(coefficient_values)) {
+      for (nm in names(coefficient_values)) {
+        equation$coefficients[nm] <- as.numeric(coefficient_values[[nm]])
+      }
+    }
+    is_glm <- inherits(equation, "glm")
+    f_vec <- function(z) {
+      nd <- stats::setNames(data.frame(z = z), variable)
+      for (nm in names(exogenous_values)) {
+        nd[[nm]] <- exogenous_values[[nm]]
+      }
+      tryCatch({
+        if (is_glm) {
+          as.numeric(stats::predict(equation, newdata = nd,
+                                    type = "response"))
+        } else {
+          as.numeric(stats::predict(equation, newdata = nd))
+        }
+      }, error = function(e) rep(NA_real_, length(z)))
+    }
+    f <- function(z) f_vec(z)
+  } else {
+    expr_str <- pieces$expr_str
+    clash <- intersect(names(exogenous_values), names(coefs))
+    if (length(clash)) {
+      stop("'exogenous_values' declares ",
+           paste0("'", clash, "'", collapse = ", "),
+           ", which ", if (length(clash) == 1L) "is a" else "are",
+           " fitted coefficient", if (length(clash) == 1L) "" else "s",
+           " of the equation: the declaration would silently overwrite ",
+           "the fit. To vary a fitted coefficient deliberately, use ",
+           "'coefficient_values'", call. = FALSE)
+    }
+    if (length(coefficient_values)) {
+      for (nm in names(coefficient_values)) {
+        coefs[nm] <- as.numeric(coefficient_values[[nm]])
+      }
+    }
+    known <- c(variable, names(coefs), names(exogenous_values))
+    free <- setdiff(pieces$symbols, known)
+    free <- free[!vapply(free, exists, logical(1), envir = baseenv())]
+    if (length(free)) {
+      stop("the equation consults ",
+           paste0("'", free, "'", collapse = ", "),
+           " but no value was declared for ",
+           if (length(free) == 1L) "it" else "them",
+           ": pass fixed values through 'exogenous_values'", call. = FALSE)
+    }
+
+    eval_env <- new.env()
+    if (!is.null(coefs)) {
+      for (nm in names(coefs)) {
+        eval_env[[nm]] <- coefs[nm]
+      }
+    }
+    for (nm in names(exogenous_values)) {
+      eval_env[[nm]] <- exogenous_values[[nm]]
+    }
+
+    f <- function(z) {
+      eval_env[[variable]] <- z
+      tryCatch(
+        eval(parse(text = expr_str), envir = eval_env),
+        error = function(e) NA
+      )
+    }
+    f_vec <- function(z) sapply(z, f)
   }
-  
+
   # Grid search for sign changes
   grid <- seq(range[1], range[2], length.out = n_grid)
-  f_vals <- sapply(grid, f)
+  f_vals <- f_vec(grid)
   
   # Find sign changes
   valid_idx <- which(!is.na(f_vals))
@@ -747,21 +1101,35 @@ analyze_fixed_points <- function(equation, variable,
     ))
   }
   
-  sign_changes <- which(diff(sign(f_vals[valid_idx])) != 0)
-  
-  fixed_points <- numeric(0)
-  
-  for (i in sign_changes) {
+  # A grid point that lands exactly on a root has sign 0. Counting it
+  # through diff(sign(...)) != 0 counted the same crossing twice -- once
+  # into the zero and once out of it -- and uniroot then refined the same
+  # root from both adjacent brackets, so it appeared twice in the output.
+  # An exact zero is a root in its own right; a crossing is a strict sign
+  # flip between consecutive evaluable grid points.
+  s <- sign(f_vals[valid_idx])
+  fixed_points <- grid[valid_idx][s == 0]
+
+  strict_flips <- which(s[-length(s)] * s[-1] < 0)
+  for (i in strict_flips) {
     idx1 <- valid_idx[i]
     idx2 <- valid_idx[i + 1]
     # Refine with uniroot
     fp <- tryCatch({
       stats::uniroot(f, c(grid[idx1], grid[idx2]))$root
     }, error = function(e) NA)
-    
+
     if (!is.na(fp)) {
       fixed_points <- c(fixed_points, fp)
     }
+  }
+
+  # Two detections closer than half a grid step are the same root seen
+  # twice: the grid cannot resolve distinct roots below its own spacing.
+  if (length(fixed_points) > 1) {
+    fixed_points <- sort(fixed_points)
+    step <- (range[2] - range[1]) / (n_grid - 1)
+    fixed_points <- fixed_points[c(TRUE, diff(fixed_points) > step / 2)]
   }
   
   if (length(fixed_points) == 0) {
@@ -804,7 +1172,12 @@ analyze_fixed_points <- function(equation, variable,
     stability = stability,
     eigenvalue = eigenvalues
   )
-  
+
+  # A fixed point found with exogenous variables held fixed is conditional
+  # on that fixing: the declaration travels with the result.
+  attr(result, "variable") <- variable
+  attr(result, "exogenous_values") <- exogenous_values
+  attr(result, "coefficient_values") <- coefficient_values
   return(result)
 }
 
@@ -812,56 +1185,213 @@ analyze_fixed_points <- function(equation, variable,
 #'
 #' Examines how fixed points change as a parameter varies.
 #'
+#' The parameter must actually appear in the equation, and is varied
+#' according to what it is: a fitted coefficient is overridden through
+#' \code{coefficient_values} of \code{\link{analyze_fixed_points}}, and a
+#' free variable of the expression is bound through
+#' \code{exogenous_values}. A name that is neither is an error -- sweeping
+#' it would evaluate the same equation \code{n_param} times and label the
+#' identical copies with the parameter's name.
+#'
+#' When one name could denote both: for \code{lm}/\code{glm} equations a
+#' plain term's coefficient label coincides with the variable's name, and
+#' the name is taken as the variable (labels that are never variables, like
+#' \code{"I(Z)"}, denote their coefficient); for \code{nls} and
+#' \code{symbolic_equation} equations a coefficient name is a symbol of the
+#' formula itself and is taken as the coefficient.
+#'
 #' @param equation Fitted equation object.
 #' @param variable Name of the main variable.
-#' @param parameter Name of the parameter to vary.
+#' @param parameter Name of the parameter to vary. Must be a fitted
+#'   coefficient or a variable of the equation, and must differ from
+#'   \code{variable}.
 #' @param param_range Range for parameter values.
 #' @param n_param Number of parameter values to test.
 #' @param z_range Range for searching fixed points.
 #' @param exogenous_values Fixed values for other variables.
 #'
-#' @return Object of class "bifurcation_analysis".
+#' @return Object of class "bifurcation_analysis". \code{$data} holds the
+#'   fixed points found; \code{$status} holds one row per requested
+#'   parameter value -- \code{"ok"}, \code{"no_fixed_points"} or
+#'   \code{"error"} with the error's message -- so the requested grid can
+#'   always be reconstructed and a failure is never mistaken for an
+#'   absence; \code{$mode} records whether the parameter was varied as a
+#'   \code{"coefficient"} or as an \code{"exogenous"} variable.
+#' @examples
+#' # dZ = r*Z - Z^2: transcritical bifurcation at r = 0
+#' set.seed(1)
+#' data <- data.frame(Z = seq(-1, 3, length.out = 80))
+#' data$dZ <- 2 * data$Z - data$Z^2 + 0.01 * stats::rnorm(80)
+#' fit <- stats::nls(dZ ~ r * Z - Z^2, data = data, start = list(r = 1))
+#' bif <- analyze_bifurcations(fit, variable = "Z", parameter = "r",
+#'                             param_range = c(-1, 1), n_param = 11,
+#'                             z_range = c(-3, 3))
+#' print(bif)
 #' @export
 analyze_bifurcations <- function(equation, variable, parameter,
                                  param_range = c(-5, 5),
                                  n_param = 50,
                                  z_range = c(-10, 10),
                                  exogenous_values = list()) {
-  
+
+  if (!is.character(parameter) || length(parameter) != 1L ||
+      !nzchar(parameter)) {
+    stop("'parameter' must be a single name", call. = FALSE)
+  }
+  if (identical(parameter, variable)) {
+    stop("'parameter' and 'variable' are both '", variable,
+         "': the bifurcation parameter cannot be the variable whose ",
+         "fixed points are being tracked", call. = FALSE)
+  }
+  ed_check_named_list(exogenous_values, "exogenous_values")
+  if (parameter %in% names(exogenous_values)) {
+    stop("'exogenous_values' already fixes '", parameter,
+         "', the parameter being varied", call. = FALSE)
+  }
+
+  pieces <- ed_equation_pieces(equation)
+  # For an lm/glm a plain term's coefficient label coincides with the
+  # variable's own name; there the name denotes the variable, and labels
+  # that are never variables -- "I(Z)", "(Intercept)" -- denote their
+  # coefficient. For an expression (nls, symbolic_equation) a coefficient
+  # name is a genuine symbol of the formula and denotes the coefficient.
+  candidates <- if (pieces$kind == "model") {
+    list(exogenous = pieces$symbols, coefficient = names(pieces$coefs))
+  } else {
+    list(coefficient = names(pieces$coefs), exogenous = pieces$symbols)
+  }
+  mode <- if (parameter %in% candidates[[1L]]) {
+    names(candidates)[1L]
+  } else if (parameter %in% candidates[[2L]]) {
+    names(candidates)[2L]
+  } else {
+    stop("parameter '", parameter, "' appears nowhere in the equation: ",
+         "it is neither a fitted coefficient (",
+         paste(names(pieces$coefs), collapse = ", "),
+         ") nor a variable (",
+         paste(pieces$symbols, collapse = ", "),
+         "). Sweeping it would return n_param identical copies of the ",
+         "same fixed points", call. = FALSE)
+  }
+
+  # Names the equation never consults are diagnosed once, here, instead of
+  # once per parameter value inside the loop.
+  unused <- setdiff(names(exogenous_values), pieces$symbols)
+  if (length(unused)) {
+    warning("'exogenous_values' declares ",
+            paste0("'", unused, "'", collapse = ", "),
+            ", which the equation never consults: dropped", call. = FALSE)
+    exogenous_values <- exogenous_values[setdiff(names(exogenous_values),
+                                                 unused)]
+  }
+
   param_vals <- seq(param_range[1], param_range[2], length.out = n_param)
-  
-  all_fps <- list()
-  
+
+  all_fps <- vector("list", length(param_vals))
+  status <- data.frame(
+    parameter_value = param_vals,
+    n_fixed_points = NA_integer_,
+    status = NA_character_,
+    message = NA_character_
+  )
+
   for (i in seq_along(param_vals)) {
-    # Set parameter value
-    exog <- exogenous_values
-    exog[[parameter]] <- param_vals[i]
-    
     fps <- tryCatch({
-      analyze_fixed_points(equation, variable, range = z_range,
-                           exogenous_values = exog)
-    }, error = function(e) {
-      data.frame(fixed_point = numeric(0), stability = character(0), eigenvalue = numeric(0))
-    })
-    
-    if (nrow(fps) > 0) {
-      fps$parameter_value <- param_vals[i]
-      fps$parameter_name <- parameter
-      all_fps[[i]] <- fps
+      if (mode == "coefficient") {
+        suppressMessages(analyze_fixed_points(
+          equation, variable, range = z_range,
+          exogenous_values = exogenous_values,
+          coefficient_values = stats::setNames(list(param_vals[i]),
+                                               parameter)
+        ))
+      } else {
+        exog <- exogenous_values
+        exog[[parameter]] <- param_vals[i]
+        suppressMessages(analyze_fixed_points(
+          equation, variable, range = z_range,
+          exogenous_values = exog
+        ))
+      }
+    }, error = function(e) e)
+
+    if (inherits(fps, "error")) {
+      # A failure is recorded as a failure: it must never be mistaken for
+      # a parameter value that simply has no fixed points.
+      status$status[i] <- "error"
+      status$message[i] <- conditionMessage(fps)
+    } else {
+      status$n_fixed_points[i] <- nrow(fps)
+      status$status[i] <- if (nrow(fps) > 0) "ok" else "no_fixed_points"
+      if (nrow(fps) > 0) {
+        fps$parameter_value <- param_vals[i]
+        fps$parameter_name <- parameter
+        all_fps[[i]] <- fps
+      }
     }
   }
-  
+
   bifurc_data <- do.call(rbind, all_fps)
-  
+  if (is.null(bifurc_data)) {
+    bifurc_data <- data.frame(
+      fixed_point = numeric(0), stability = character(0),
+      eigenvalue = numeric(0), parameter_value = numeric(0),
+      parameter_name = character(0)
+    )
+  }
+
   result <- list(
     data = bifurc_data,
+    status = status,
+    mode = mode,
     parameter = parameter,
     variable = variable,
-    param_range = param_range
+    param_range = param_range,
+    exogenous_values = exogenous_values
   )
-  
+
   class(result) <- "bifurcation_analysis"
   return(result)
+}
+
+#' Print a Bifurcation Analysis
+#'
+#' @param x Object of class bifurcation_analysis.
+#' @param ... Additional arguments (ignored).
+#'
+#' @return \code{x}, invisibly.
+#' @export
+print.bifurcation_analysis <- function(x, ...) {
+  cat("Bifurcation analysis: fixed points of '", x$variable,
+      "' as '", x$parameter, "' varies (as a ",
+      if (is.null(x$mode)) "parameter" else x$mode, ")\n", sep = "")
+  if (!is.null(x$status)) {
+    n_ok <- sum(x$status$status == "ok")
+    n_empty <- sum(x$status$status == "no_fixed_points")
+    n_err <- sum(x$status$status == "error")
+    cat(sprintf(
+      "  %d parameter values in [%g, %g]: %d with fixed points, %d without, %d failed\n",
+      nrow(x$status), x$param_range[1], x$param_range[2],
+      n_ok, n_empty, n_err))
+    if (n_err > 0) {
+      first_err <- which(x$status$status == "error")[1]
+      cat("  first failure, at ", x$parameter, " = ",
+          format(x$status$parameter_value[first_err]), ": ",
+          x$status$message[first_err], "\n", sep = "")
+    }
+  }
+  if (length(x$exogenous_values)) {
+    cat("  exogenous variables held fixed: ",
+        paste(names(x$exogenous_values),
+              vapply(x$exogenous_values, format, character(1)),
+              sep = " = ", collapse = ", "), "\n", sep = "")
+  }
+  if (!is.null(x$data) && nrow(x$data) > 0) {
+    cat("  fixed points found: ", nrow(x$data), " (",
+        paste(names(table(x$data$stability)),
+              table(x$data$stability),
+              sep = ": ", collapse = ", "), ")\n", sep = "")
+  }
+  invisible(x)
 }
 
 #' Plot Bifurcation Diagram
@@ -1242,11 +1772,29 @@ sensitivity_analysis <- function(equation, data, response = NULL,
   if (is.null(response) && !is.null(derivative_col)) {
     response <- derivative_col
   }
-  
+
+  equation <- as_symbolic_equation(equation)
+
+  # A discovered equation has its constants written in as literals and reports
+  # no coefficients; the sensitivity being asked about is precisely the
+  # sensitivity to those constants, so they are made into parameters first.
+  if (inherits(equation, "symbolic_equation") &&
+      length(stats::coef(equation)) == 0L) {
+    eq_expr <- if (!is.null(equation$expression)) equation$expression else equation$string
+    if (!is.null(eq_expr)) {
+      plan <- cv_refit_plan(eq_expr, equation, data)
+      if (identical(plan$kind, "discovered")) {
+        equation$expression <- plan$expression
+        equation$string <- plan$expression
+        equation$coefficients <- unlist(plan$start)
+      }
+    }
+  }
+
   coefs <- stats::coef(equation)
   if (is.null(coefs) || length(coefs) == 0) {
     warning("No coefficients found in equation")
-    return(data.frame(parameter = character(0), estimate = numeric(0), 
+    return(data.frame(parameter = character(0), estimate = numeric(0),
                       sensitivity = numeric(0), elasticity = numeric(0)))
   }
   
@@ -1339,6 +1887,13 @@ eval_with_coefs <- function(equation, data, new_coefs) {
 #' @param n_boot Number of bootstrap samples.
 #' @param conf_level Confidence level (default 0.95).
 #' @param block_size Block size for block bootstrap (time series).
+#' @param weights Optional vector of observation weights, one per row of
+#'   \code{data}.
+#'
+#' @details A discovered equation carries its constants as literals and has no
+#'   coefficients to resample. It is therefore parameterised first, exactly as
+#'   in \code{\link{cross_validate}}, and what is resampled are the parameters
+#'   that stand in for those literals.
 #'
 #' @return Data frame with parameter estimates and confidence intervals.
 #' @export
@@ -1346,62 +1901,108 @@ bootstrap_parameters <- function(equation, data, response = NULL,
                                  derivative_col = NULL,
                                  n_boot = 500,
                                  conf_level = 0.95,
-                                 block_size = NULL) {
-  
+                                 block_size = NULL,
+                                 weights = NULL) {
+
   # Compatibility
   if (is.null(response) && !is.null(derivative_col)) {
     response <- derivative_col
   }
-  
+
+  equation <- as_symbolic_equation(equation)
   n <- nrow(data)
   if (is.null(block_size)) {
     block_size <- max(1, floor(sqrt(n)))
   }
-  
-  original_coefs <- stats::coef(equation)
+
+  if (!is.null(weights) &&
+      (!is.numeric(weights) || length(weights) != n)) {
+    stop("'weights' must be a numeric vector with one value per row of 'data'.",
+         call. = FALSE)
+  }
+
+  # Get expression for refitting, and the parameters to resample
+  eq_expr <- NULL
+  if (inherits(equation, "symbolic_equation")) {
+    eq_expr <- if (!is.null(equation$expression)) equation$expression else equation$string
+    plan <- cv_refit_plan(eq_expr, equation, data)
+    if (identical(plan$kind, "fixed")) {
+      warning("The equation carries no constant to resample")
+      return(data.frame(parameter = character(0), estimate = numeric(0),
+                        se = numeric(0), ci_lower = numeric(0),
+                        ci_upper = numeric(0)))
+    }
+    eq_expr <- plan$expression
+    original_coefs <- if (identical(plan$kind, "discovered")) {
+      # The literal the search wrote down is a starting value, not the estimate
+      # this resampling is about: the estimate is what the constant comes to on
+      # the whole sample, which is what each replicate re-estimates. Taking the
+      # literal instead would report an interval that need not even contain the
+      # point it is drawn around.
+      on_full <- tryCatch(
+        stats::coef(fit_specified_equation(
+          eq_expr, data = data, response = response,
+          start = as.list(unlist(plan$start)),
+          method = cv_fit_method(eq_expr, data), weights = weights)),
+        error = function(e) NULL)
+      if (is.null(on_full)) {
+        warning("The equation could not be fitted on the full sample; ",
+                "the constants found by the search are reported instead")
+        unlist(plan$start)
+      } else {
+        on_full
+      }
+    } else {
+      stats::coef(equation)
+    }
+  } else if (inherits(equation, "nls") || inherits(equation, "lm")) {
+    eq_form <- stats::formula(equation)
+    original_coefs <- stats::coef(equation)
+  } else {
+    original_coefs <- stats::coef(equation)
+  }
+
   if (is.null(original_coefs) || length(original_coefs) == 0) {
     warning("No coefficients found in equation")
     return(data.frame(parameter = character(0), estimate = numeric(0),
                       se = numeric(0), ci_lower = numeric(0), ci_upper = numeric(0)))
   }
-  
+
   n_coef <- length(original_coefs)
-  
+
   # Storage for bootstrap estimates
   boot_coefs <- matrix(NA, nrow = n_boot, ncol = n_coef)
   colnames(boot_coefs) <- names(original_coefs)
-  
-  # Get expression for refitting
-  if (inherits(equation, "symbolic_equation")) {
-    eq_expr <- if (!is.null(equation$expression)) equation$expression else equation$string
-  } else if (inherits(equation, "nls")) {
-    eq_form <- stats::formula(equation)
-  } else if (inherits(equation, "lm")) {
-    eq_form <- stats::formula(equation)
-  }
-  
+
   for (b in 1:n_boot) {
     # Block bootstrap indices
     boot_idx <- block_bootstrap_indices(n, block_size)
     boot_data <- data[boot_idx, , drop = FALSE]
-    
+    boot_weights <- if (is.null(weights)) NULL else weights[boot_idx]
+
     # Refit on bootstrap sample
     tryCatch({
       if (inherits(equation, "lm")) {
-        fit <- stats::lm(eq_form, data = boot_data)
+        args <- list(formula = eq_form, data = boot_data)
+        if (!is.null(boot_weights)) args$weights <- boot_weights
+        fit <- do.call(stats::lm, args)
         boot_coefs[b, ] <- stats::coef(fit)[names(original_coefs)]
       } else if (inherits(equation, "nls")) {
         if (!requireNamespace("minpack.lm", quietly = TRUE)) {
           stop("minpack.lm required")
         }
-        fit <- minpack.lm::nlsLM(eq_form, data = boot_data, 
-                                 start = as.list(original_coefs),
-                                 control = minpack.lm::nls.lm.control(maxiter = 100))
+        args <- list(formula = eq_form, data = boot_data,
+                     start = as.list(original_coefs),
+                     control = minpack.lm::nls.lm.control(maxiter = 100))
+        if (!is.null(boot_weights)) args$weights <- boot_weights
+        fit <- do.call(minpack.lm::nlsLM, args)
         boot_coefs[b, ] <- stats::coef(fit)[names(original_coefs)]
       } else if (inherits(equation, "symbolic_equation")) {
         fit <- fit_specified_equation(eq_expr, data = boot_data,
                                       response = response,
-                                      start = as.list(original_coefs))
+                                      start = as.list(original_coefs),
+                                      method = cv_fit_method(eq_expr, boot_data),
+                                      weights = boot_weights)
         boot_coefs[b, ] <- stats::coef(fit)[names(original_coefs)]
       }
     }, error = function(e) {

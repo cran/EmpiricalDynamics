@@ -91,24 +91,6 @@ read_empirical_data <- function(file, time_col = NULL, date_format = NULL, ...) 
 }
 
 
-#' Calculate Coefficient Change (Internal)
-#' @noRd
-coefficient_change <- function(eq_new, eq_old) {
-  coef_new <- stats::coef(eq_new)
-  coef_old <- stats::coef(eq_old)
-  
-  if (is.null(coef_new) || is.null(coef_old)) {
-    return(Inf)
-  }
-  
-  common <- intersect(names(coef_new), names(coef_old))
-  
-  if (length(common) == 0) {
-    return(Inf)
-  }
-  
-  sqrt(mean((coef_new[common] - coef_old[common])^2))
-}
 
 
 #' Default ggplot2 Theme for EmpiricalDynamics
@@ -214,11 +196,25 @@ extract_formula_vars <- function(formula) {
 }
 
 
+#' Square and Reciprocal (Internal)
+#'
+#' The genetic search writes equations with \code{square()} and \code{inv()},
+#' which are not \R functions. They are defined here, in the package namespace,
+#' so that they resolve wherever such an equation is evaluated -- including
+#' inside \code{nls()} and \code{nlsLM()}, which evaluate the model formula in
+#' its own environment and never see \code{create_eval_env()}.
+#' @noRd
+square <- function(x) x^2
+
+#' @noRd
+inv <- function(x) 1/x
+
+
 #' Create Safe Evaluation Environment (Internal)
 #' @noRd
 create_eval_env <- function(data, params = list()) {
   env <- new.env(parent = baseenv())
-  
+
   # Add mathematical functions
   env$exp <- base::exp
   env$log <- base::log
@@ -228,8 +224,8 @@ create_eval_env <- function(data, params = list()) {
   env$tan <- base::tan
   env$abs <- base::abs
   env$sign <- base::sign
-  env$inv <- function(x) 1/x
-  env$square <- function(x) x^2
+  env$inv <- inv
+  env$square <- square
   env$logistic <- function(x, k = 1, x0 = 0) 1 / (1 + base::exp(-k * (x - x0)))
   env$threshold <- function(x, c) ifelse(x > c, 1, 0)
   env$softplus <- function(x) base::log(1 + base::exp(x))
@@ -261,21 +257,6 @@ format_number <- function(x, digits = 4, scientific = TRUE) {
 }
 
 
-#' Generate Block Bootstrap Indices (Internal)
-#' @noRd
-block_bootstrap_indices <- function(n, block_size = NULL, n_samples = 200) {
-  if (is.null(block_size)) {
-    block_size <- max(5, floor(n^(1/3)))
-  }
-  n_blocks <- ceiling(n / block_size)
-  max_start <- n - block_size + 1
-  
-  lapply(1:n_samples, function(i) {
-    starts <- sample(1:max_start, n_blocks, replace = TRUE)
-    indices <- unlist(lapply(starts, function(s) s:(s + block_size - 1)))
-    indices[1:n]
-  })
-}
 
 
 #' Print Rule (Internal)
